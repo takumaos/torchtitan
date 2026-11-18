@@ -87,6 +87,10 @@ jobs:
         # bitwise tests require FA3 instead of PyTorch's FA2 fallback.
         python -m pip install flash-attn-3 \
           --extra-index-url https://download.pytorch.org/whl/test/cu130
+        PIP_EXTRA_INDEX_URL= USE_CPP=0 python -m pip install --pre -r .github/requirements-torchao.txt \
+          --index-url ${{ matrix.index-url }}
+        # Keep the Triton version supplied by PyTorch nightly.
+        python -m pip install --no-deps -r torchtitan/experiments/graph_trainer/requirements.txt
         python -m pip install git+https://github.com/meta-pytorch/autoparallel.git
 
         mkdir -p "$RUNNER_TEMP/artifacts-to-be-uploaded"

@@ -11,6 +11,8 @@ import hashlib
 import logging
 import os
 import pickle
+import re
+import sys
 from dataclasses import dataclass
 from typing import Any, NewType, TYPE_CHECKING
 
@@ -26,6 +28,7 @@ from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torchtitan.experiments.graph_trainer.make_fx_tracer import (
     _unwrap_subclasses,
     extract_train_state,
+    FX_TRACE_CONTRACT_VERSION,
     SubclassLayout,
     TracedResult,
 )
@@ -76,6 +79,12 @@ def get_spmd_precompile_meshes(
     return meshes
 
 
+def _placement_signature(placement: object) -> str:
+    """A placement's type and repr, which name its structure, minus any address."""
+    text = f"{type(placement).__qualname__}:{placement!r}"
+    return re.sub(r" at 0x[0-9a-f]+", "", text)
+
+
 def compute_config_fingerprint(
     model: torch.nn.Module,
     compile_config: GraphTrainerCompileConfig,
@@ -83,21 +92,38 @@ def compute_config_fingerprint(
 ) -> ConfigFingerprint:
     """
     Compute a fingerprint that captures everything affecting the compiled output:
-    model parameter/buffer shapes and dtypes, parallelism dimensions, and
-    compile configuration. Returns the first 16 chars of a SHA-256 hex digest.
+    model parameter/buffer shapes and dtypes, FlexShard placements, parallelism
+    dimensions, and compile configuration. Returns the first 16 chars of a
+    SHA-256 hex digest.
     """
     h = hashlib.sha256()
 
+    # FlexShard is optional and is loaded only when it shards the model.
+    flex_shard = sys.modules.get("flex_shard")
     for name, param in model.named_parameters():
         h.update(f"param:{name}:{list(param.shape)}:{param.dtype}\n".encode())
+        placements = flex_shard.get_placements(param) if flex_shard else None
+        if placements is not None:
+            signature = [_placement_signature(p) for p in placements]
+            h.update(f"placement:{name}:{signature}\n".encode())
     for name, buf in model.named_buffers():
         h.update(f"buffer:{name}:{list(buf.shape)}:{buf.dtype}\n".encode())
 
     for f in dataclasses.fields(parallelism_context):
-        if not f.name.startswith("_"):
-            h.update(
-                f"parallel:{f.name}:{getattr(parallelism_context, f.name)}\n".encode()
+        if f.name.startswith("_"):
+            continue
+        value = getattr(parallelism_context, f.name)
+        if f.name == "storage_sharding":
+            # Applied placements are hashed above; callback reprs are not stable.
+            value = (
+                type(value).__qualname__,
+                tuple(
+                    (field.name, getattr(value, field.name))
+                    for field in dataclasses.fields(value)
+                    if field.name != "placement_fn"
+                ),
             )
+        h.update(f"parallel:{f.name}:{value}\n".encode())
 
     h.update(f"compile:extra_passes:{list(compile_config.extra_passes)}\n".encode())
     h.update(f"compile:memory_policy:{compile_config.memory_policy}\n".encode())
@@ -114,6 +140,7 @@ def compute_config_fingerprint(
     h.update(
         f"compile:ep_overlap:module_fqn:{compile_config.ep_overlap.module_fqn}\n".encode()
     )
+    h.update(f"fx_trace_contract:{FX_TRACE_CONTRACT_VERSION}\n".encode())
     h.update(f"torch_version:{torch.__version__}\n".encode())
 
     if torch.cuda.is_available():

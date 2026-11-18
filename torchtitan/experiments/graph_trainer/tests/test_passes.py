@@ -33,6 +33,7 @@ from torchtitan.config import PrecisionConfig, TrainingConfig
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelismContext
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.experiments.graph_trainer.common_utils import (
     _EP_TOKEN_COUNT_EXCHANGE,
     _EP_TOKEN_COUNT_SYNC,
@@ -44,6 +45,7 @@ from torchtitan.experiments.graph_trainer.common_utils import (
     apply_simple_fsdp,
     get_default_transformer_block_buckets,
     get_simple_fsdp_mesh,
+    RECOMPUTE_REGION,
 )
 from torchtitan.experiments.graph_trainer.configs import (
     EpOverlapConfig,
@@ -124,6 +126,7 @@ from torchtitan.experiments.graph_trainer.subgraph_regions import (
     SUBGRAPH_REGION,
     SUBGRAPH_REGION_ROLE,
 )
+from torchtitan.experiments.graph_trainer.tests import _effectful_ops  # noqa: F401
 from torchtitan.experiments.graph_trainer.tests.test_cpu_offload import (  # noqa: F401
     TestCpuOffloadPass,
 )
@@ -139,19 +142,10 @@ from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import MoE
 
 
-@torch.library.custom_op(
-    "torchtitan_graph_trainer_test::ordered_identity", mutates_args=()
-)
-def _ordered_identity(x: torch.Tensor) -> torch.Tensor:
-    return x.clone()
-
-
-@_ordered_identity.register_fake
-def _ordered_identity_fake(x: torch.Tensor) -> torch.Tensor:
-    return torch.empty_like(x)
-
-
-_ordered_identity.register_effect(torch.library.EffectType.ORDERED)
+def _graph_trainer_parallelism(**fields) -> SimpleNamespace:
+    """A parallelism stand-in for GraphTrainer's default (SimpleFSDP) backend."""
+    fields.setdefault("storage_sharding", FullyShardConfig())
+    return SimpleNamespace(**fields)
 
 
 class TestDefaultTransformerBlockBuckets(TestCase):
@@ -170,7 +164,7 @@ class TestDefaultTransformerBlockBuckets(TestCase):
                     layers=[SimpleNamespace(feed_forward=None) for _ in range(2)],
                     mtp_layers=[object()],
                 ),
-                parallelism=SimpleNamespace(),
+                parallelism=_graph_trainer_parallelism(),
                 training=SimpleNamespace(disable_accelerator_graphs=False),
             )
 
@@ -206,10 +200,10 @@ class TestDefaultTransformerBlockBuckets(TestCase):
             ),
             loss=None,
             model=SimpleNamespace(layers=[SimpleNamespace(feed_forward=None)]),
-            parallelism=SimpleNamespace(
+            parallelism=_graph_trainer_parallelism(
                 data_parallel_replicate_degree=2,
                 data_parallel_shard_degree=2,
-                storage_sharding=SimpleNamespace(reshard_after_forward="always"),
+                storage_sharding=FullyShardConfig(reshard_after_forward="always"),
                 pipeline_parallel_degree=1,
             ),
             training=TrainingConfig(disable_accelerator_graphs=True),
@@ -281,7 +275,7 @@ class TestDefaultTransformerBlockBuckets(TestCase):
                 model=SimpleNamespace(
                     layers=[SimpleNamespace(feed_forward=None) for _ in range(2)]
                 ),
-                parallelism=SimpleNamespace(),
+                parallelism=_graph_trainer_parallelism(),
                 training=SimpleNamespace(
                     disable_accelerator_graphs=disable_accelerator_graphs
                 ),
@@ -2780,8 +2774,8 @@ class TestApplySACPass(TestCase):
                     view,
                 ) = self._fsdp_unshard_test_graph()
                 config = SimpleNamespace(
-                    parallelism=SimpleNamespace(
-                        storage_sharding=SimpleNamespace(
+                    parallelism=_graph_trainer_parallelism(
+                        storage_sharding=FullyShardConfig(
                             reshard_after_forward=reshard_after_forward
                         ),
                         pipeline_parallel_degree=pp_degree,
@@ -3062,12 +3056,13 @@ class TestFullMemoryPolicy(TestCase):
             layer_fqns=["layers.3.feed_forward.router.gate"],
         )
         config = SimpleNamespace(
+            parallelism=ParallelismConfig(),
             compile=GraphTrainerCompileConfig(
                 memory_policy="full",
                 full_recompute_save_ops=(
                     "layers.*.feed_forward.router.gate :: aten.mm.default"
                 ),
-            )
+            ),
         )
 
         tag_with_memory_policy_pass(gm, config=config)
@@ -3146,7 +3141,8 @@ class TestMinCutMemoryPolicy(TestCase):
     @staticmethod
     def _config():
         return SimpleNamespace(
-            compile=GraphTrainerCompileConfig(memory_policy="min_cut")
+            compile=GraphTrainerCompileConfig(memory_policy="min_cut"),
+            parallelism=ParallelismConfig(),
         )
 
     @staticmethod
@@ -3798,6 +3794,201 @@ class TestChunkPasses(TestCase):
         for before, after in zip(nodes, nodes[1:]):
             self.assertLess(order[before], order[after])
 
+    def _run_cpu_graph_with_identity_exchanges(self, gm, *inputs):
+        class IdentityExchange(torch.fx.Interpreter):
+            def call_function(self, target, args, kwargs):
+                if target in (
+                    torch.ops._c10d_functional.all_to_all_single.default,
+                    torch.ops._c10d_functional.wait_tensor.default,
+                ):
+                    return args[0].clone()
+                return super().call_function(target, args, kwargs)
+
+        return IdentityExchange(gm).run(*inputs)
+
+    def test_ep_overlap_preserves_bucket_copy_before_alias_read(self):
+        for native_copy, shared_buffer, write_owned in (
+            (False, False, True),
+            (True, False, True),
+            (True, True, True),
+            (True, False, False),
+        ):
+            for pair_first in (False, True):
+                with self.subTest(
+                    native_copy=native_copy,
+                    pair_first=pair_first,
+                    shared_buffer=shared_buffer,
+                    write_owned=write_owned,
+                ):
+                    graph = torch.fx.Graph()
+                    x = graph.placeholder("x")
+                    sources = [graph.placeholder(f"source{idx}") for idx in (0, 1)]
+                    outputs = []
+                    buffer = None
+                    for chunk_id, source in enumerate(sources):
+                        nodes = []
+                        if buffer is None or not shared_buffer:
+                            buffer = graph.call_function(
+                                torch.ops.aten.full.default,
+                                args=([4], float("nan")),
+                            )
+                            nodes.append(buffer)
+                        weight = graph.call_function(
+                            torch.ops.aten.view.default, args=(buffer, [2, 2])
+                        )
+                        if native_copy:
+                            copy = graph.call_function(
+                                torch.ops.fsdp._all_gather_copy_out_.default,
+                                args=([buffer], source, [4], [1], 1),
+                            )
+                        else:
+                            copy = graph.call_function(
+                                torch.ops.aten.copy_.default, args=(buffer, source)
+                            )
+                        mm = graph.call_function(
+                            torch.ops.aten.mm.default, args=(x, weight)
+                        )
+                        dispatch = graph.call_function(
+                            torch.ops._c10d_functional.all_to_all_single.default,
+                            args=(mm, [], [], "ep"),
+                        )
+                        wait = graph.call_function(
+                            torch.ops._c10d_functional.wait_tensor.default,
+                            args=(dispatch,),
+                        )
+                        for node in [*nodes, weight, copy, mm, dispatch, wait]:
+                            if node is not copy or write_owned:
+                                self._mark_chunk_body(node, chunk_id=chunk_id)
+                        self._mark_chunk_body(
+                            dispatch,
+                            chunk_id=chunk_id,
+                            ep="dispatch",
+                            token_exchange=True,
+                        )
+                        outputs.append(wait)
+                    graph.output(tuple(outputs))
+                    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+                    inputs = (
+                        torch.ones(1, 2),
+                        torch.arange(1, 5, dtype=torch.float32),
+                        torch.arange(11, 15, dtype=torch.float32),
+                    )
+                    expected = self._run_cpu_graph_with_identity_exchanges(gm, *inputs)
+                    with patch(
+                        "torchtitan.experiments.graph_trainer.ep_overlap_pass.logger.warning"
+                    ) as warning:
+                        self._schedule_ep_overlap_and_order(
+                            gm, pair_first_token_exchange=pair_first
+                        )
+                    warning.assert_not_called()
+                    actual = self._run_cpu_graph_with_identity_exchanges(gm, *inputs)
+                    self.assertEqual(actual, expected, atol=0, rtol=0)
+
+    def test_ep_overlap_serializes_first_exchanges_for_post_wait_alias_read(self):
+        for pair_first in (False, True):
+            for wait_for_combine in (False, True):
+                with self.subTest(
+                    pair_first=pair_first, wait_for_combine=wait_for_combine
+                ):
+                    graph = torch.fx.Graph()
+                    sources = [graph.placeholder(f"source{idx}") for idx in (0, 1)]
+                    outputs = []
+                    c10d = torch.ops._c10d_functional
+                    for layer_id in (0, 1):
+                        buffer = graph.call_function(
+                            torch.ops.aten.full.default, ([4], float("nan"))
+                        )
+                        for chunk_id, source in enumerate(sources):
+                            copy = graph.call_function(
+                                torch.ops.fsdp._all_gather_copy_out_.default,
+                                ([buffer], source, [4], [1], 1),
+                            )
+                            nodes = [buffer, copy] if chunk_id == 0 else [copy]
+                            pre = source
+                            if chunk_id == 1:
+                                pre = graph.call_function(
+                                    torch.ops.aten.add.Tensor, (source, buffer)
+                                )
+                                nodes.append(pre)
+                            dispatch = graph.call_function(
+                                c10d.all_to_all_single.default, (pre, [], [], "ep")
+                            )
+                            wait = graph.call_function(
+                                c10d.wait_tensor.default, (dispatch,)
+                            )
+                            nodes.extend((dispatch, wait))
+                            read = wait
+                            if chunk_id == 0 and not wait_for_combine:
+                                read = graph.call_function(
+                                    torch.ops.aten.add.Tensor, (wait, buffer)
+                                )
+                                nodes.append(read)
+                            combine_input = (
+                                source if chunk_id == 0 and wait_for_combine else read
+                            )
+                            combine = graph.call_function(
+                                c10d.all_to_all_single.default,
+                                (combine_input, [], [], "ep"),
+                            )
+                            result = graph.call_function(
+                                c10d.wait_tensor.default, (combine,)
+                            )
+                            nodes.extend((combine, result))
+                            if chunk_id == 0 and wait_for_combine:
+                                result = graph.call_function(
+                                    torch.ops.aten.add.Tensor, (result, buffer)
+                                )
+                                nodes.append(result)
+                            fqn = f"layers.{layer_id}.feed_forward"
+                            for node in nodes:
+                                self._mark_chunk_body(node, fqn=fqn, chunk_id=chunk_id)
+                            for launch, ep in (
+                                (dispatch, "dispatch"),
+                                (combine, "combine"),
+                            ):
+                                self._mark_chunk_body(
+                                    launch,
+                                    fqn=fqn,
+                                    chunk_id=chunk_id,
+                                    ep=ep,
+                                    token_exchange=True,
+                                )
+                            outputs.append(result)
+                    graph.output(tuple(outputs))
+                    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+                    inputs = (
+                        torch.arange(1, 5, dtype=torch.float32),
+                        torch.arange(11, 15, dtype=torch.float32),
+                    )
+                    expected = self._run_cpu_graph_with_identity_exchanges(gm, *inputs)
+                    with patch(
+                        "torchtitan.experiments.graph_trainer.ep_overlap_pass.logger.warning"
+                    ) as validation_warning:
+                        _schedule_ep_overlap_regions(
+                            gm,
+                            module_pattern="layers.*.feed_forward",
+                            require_all_to_all=False,
+                            reorder=False,
+                            pair_first_token_exchange=pair_first,
+                        )
+                    validation_warning.assert_not_called()
+                    with patch(
+                        "torchtitan.experiments.graph_trainer.ep_overlap_pass.logger.warning"
+                    ) as warning:
+                        self._schedule_ep_overlap_and_order(
+                            gm, pair_first_token_exchange=pair_first
+                        )
+                    if pair_first:
+                        warning.assert_called_once()
+                        self.assertEqual(
+                            warning.call_args.args[1],
+                            "layers.0.feed_forward, layers.1.feed_forward",
+                        )
+                    else:
+                        warning.assert_not_called()
+                    actual = self._run_cpu_graph_with_identity_exchanges(gm, *inputs)
+                    self.assertEqual(actual, expected, atol=0, rtol=0)
+
     def _build_ep_sync_copy_schedule_gm(
         self,
         *,
@@ -3889,9 +4080,9 @@ class TestChunkPasses(TestCase):
         )
         config = SimpleNamespace(
             model=SimpleNamespace(layers=[SimpleNamespace(feed_forward=None)]),
-            parallelism=SimpleNamespace(
+            parallelism=_graph_trainer_parallelism(
                 expert_parallel_degree=1,
-                storage_sharding=SimpleNamespace(reshard_after_forward="default"),
+                storage_sharding=FullyShardConfig(reshard_after_forward="default"),
                 pipeline_parallel_degree=1,
             ),
             training=SimpleNamespace(disable_accelerator_graphs=False),
@@ -4974,6 +5165,7 @@ class TestChunkPasses(TestCase):
             return _ScheduledRegion(
                 region=ChunkedRegion(root_fqn, False, bodies),
                 phases=phases,
+                serialized_first_token_exchange=False,
             )
 
         _apply_schedule(
@@ -4982,6 +5174,7 @@ class TestChunkPasses(TestCase):
                 scheduled_region("layers.0", ((region0_start,), (region0_tail,))),
                 scheduled_region("layers.1", ((region1_start,), (region1_tail,))),
             ],
+            dependencies={node: tuple(node.all_input_nodes) for node in gm.graph.nodes},
         )
 
         order = {node: idx for idx, node in enumerate(gm.graph.nodes)}
@@ -6158,17 +6351,25 @@ class TestSelectiveActivationRematPass(TestCase):
         bwd_loss = graph.call_function(torch.ops.aten.add.Tensor, args=(a, a))
         sep = graph.call_function(torch.ops.aten.neg.default, args=(inp1,))
         bwd_layer = graph.call_function(torch.ops.aten.mul.Tensor, args=(b, b))
-        graph.output((bwd_loss, sep, bwd_layer))
+        grad_add = graph.call_function(
+            torch.ops.aten.add.Tensor, args=(bwd_loss, bwd_layer)
+        )
+        graph.output((bwd_loss, sep, bwd_layer, grad_add))
         for node in (a, b):
             node.meta["recompute"] = CheckpointPolicy.MUST_RECOMPUTE
         bwd_loss.meta["autograd_backward"] = True
         bwd_loss.meta["custom"] = {"module_fqn": "loss"}
         bwd_layer.meta["autograd_backward"] = True
         bwd_layer.meta["custom"] = {"module_fqn": "layers.0.attention"}
+        grad_add.meta["autograd_backward"] = True
+        grad_add.meta["custom"] = {"module_fqn": "loss"}
         a_name, b_name = a.name, b.name
 
         gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+        inputs = (torch.randn(4), torch.randn(4))
+        expected = gm(*inputs)
         result = selective_activation_remat_pass(gm)
+        self.assertEqual(result(*inputs), expected, atol=0, rtol=0)
 
         nodes = list(result.graph.nodes)
         node_names = [n.name for n in nodes]
@@ -6183,6 +6384,61 @@ class TestSelectiveActivationRematPass(TestCase):
         self.assertIn(a_name, node_names)
         for inp in bwd_loss.all_input_nodes:
             self.assertEqual(inp.name, a_name)
+
+    def test_loss_region_with_a_recompute_region_excluded_from_remat(self):
+        # Two disjoint backward regions, each consuming a must_recompute forward
+        # node: one is a chunked-loss region (module_fqn 'loss') and one is a
+        # model-layer AC region (module_fqn 'layers.0.*'). Only the model-layer
+        # region drives remat; the loss region is left untouched (no error).
+        graph = torch.fx.Graph()
+        inp1 = graph.placeholder("inp1")
+        inp2 = graph.placeholder("inp2")
+        a = graph.call_function(torch.ops.aten.clone.default, args=(inp1,))
+        b = graph.call_function(torch.ops.aten.clone.default, args=(inp2,))
+        # A recompute region: FlexShard replays unshards in backward under their
+        # layer's fqn, so the model backward starts at its first layers.* node even
+        # though loss gradient nodes follow it.
+        region = graph.call_function(torch.ops.aten.clone.default, args=(inp1,))
+        region.meta[RECOMPUTE_REGION] = 0
+        # The early loss backward also consumes the layer's forward value.
+        bwd_loss = graph.call_function(torch.ops.aten.add.Tensor, args=(a, b))
+        sep = graph.call_function(torch.ops.aten.neg.default, args=(inp1,))
+        bwd_layer = graph.call_function(torch.ops.aten.mul.Tensor, args=(b, b))
+        grad_add = graph.call_function(
+            torch.ops.aten.add.Tensor, args=(bwd_loss, bwd_layer)
+        )
+        graph.output((bwd_loss, sep, bwd_layer, grad_add))
+        for node in (a, b):
+            node.meta["recompute"] = CheckpointPolicy.MUST_RECOMPUTE
+        bwd_loss.meta["autograd_backward"] = True
+        bwd_loss.meta["custom"] = {"module_fqn": "loss"}
+        bwd_layer.meta["autograd_backward"] = True
+        bwd_layer.meta["custom"] = {"module_fqn": "layers.0.attention"}
+        grad_add.meta["autograd_backward"] = True
+        grad_add.meta["custom"] = {"module_fqn": "loss"}
+        a_name, b_name = a.name, b.name
+
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+        inputs = (torch.randn(4), torch.randn(4))
+        expected = gm(*inputs)
+        result = selective_activation_remat_pass(gm)
+        result.graph.lint()
+        self.assertEqual(result(*inputs), expected, atol=0, rtol=0)
+
+        nodes = list(result.graph.nodes)
+        node_names = [n.name for n in nodes]
+        dups = {n.name for n in nodes if n.name.endswith("_recomputed")}
+        # Only the model-layer region's input is rematerialized.
+        self.assertEqual(dups, {b_name + "_recomputed"})
+        for inp in bwd_layer.all_input_nodes:
+            self.assertEqual(inp.name, b_name + "_recomputed")
+        self.assertIn(b_name, node_names)
+        # The loss region is untouched: its recompute input stays and is still
+        # read directly (not remat'd, not erased).
+        self.assertIn(a_name, node_names)
+        self.assertEqual(
+            [inp.name for inp in bwd_loss.all_input_nodes], [a_name, b_name]
+        )
 
     def test_multiple_model_layer_regions_recompute_errors(self):
         # Two disjoint *model-layer* backward regions that both need remat is

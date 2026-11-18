@@ -63,6 +63,76 @@ Launch it with `NGPU=8 MODULE=my_graph_configs
 CONFIG=llama3_8b_fsdp4_tp2 ./run_train.sh`. Use the same pattern for EP and
 other parallel axes.
 
+### FlexShard backend
+
+Install the optional dependency after the PyTorch nightly and TorchTitan requirements:
+
+```bash
+USE_CPP=0 python -m pip install --pre -r .github/requirements-torchao.txt \
+  --index-url https://download.pytorch.org/whl/nightly/cu132
+python -m pip install --no-deps -r torchtitan/experiments/graph_trainer/requirements.txt
+```
+
+Use the same CUDA nightly index as your installed PyTorch. Installing FlexShard
+with `--no-deps` preserves PyTorch's matching Triton: FlexShard currently requires
+Triton 3.8, while PyTorch nightly requires 3.9. Install the matching TorchAO
+explicitly as above.
+
+FlexShard `main` provides the annotation API merged in
+[#128](https://github.com/meta-pytorch/flex_shard/pull/128). Parameter FQNs,
+mesh axes and call IDs identify complete bucket programs. GraphTrainer derives
+unshard/reduction boundaries from the traced collectives and storage mutations
+for scheduling, activation recomputation and GraphPP.
+
+Select the backend in a recipe, for example `flex_shard_configs.py`:
+
+```python
+from torchtitan.experiments.graph_trainer.flex_shard import GraphTrainerFlexShardConfig
+from torchtitan_recipes.tests.graph_trainer.llama3 import graph_trainer_llama3_debugmodel
+
+
+def llama3_flex_shard_dp8():
+    config = graph_trainer_llama3_debugmodel()
+    config.parallelism.storage_sharding = GraphTrainerFlexShardConfig()
+    config.parallelism.data_parallel_shard_degree = 8
+    config.training.steps = 10
+    config.debug.seed = 42
+    config.debug.deterministic = True
+    return config
+```
+
+```bash
+NGPU=8 MODULE=flex_shard_configs CONFIG=llama3_flex_shard_dp8 ./run_train.sh
+```
+
+Supported configurations include data-parallel sharding, EP, and GraphPP's
+`Interleaved1F1B`, `ZBVZeroBubble` and `DualPipeV` schedules. Memory policies are
+`none`, `default`, `full`, `eager` and `min_cut`. HSDP, TP, CP, CPU offload,
+AutoParallel, the SimpleFSDP AG/RS and dense-region overlap passes, tied weights
+and DistMuon are rejected. Models must use configured parameter initializers.
+
+`CheckpointManager` full-state checkpoints and same-dtype model-only exports
+are supported with Adam/AdamW. Dtype-changing model-only exports are rejected:
+choose an export dtype that leaves every parameter unchanged, or set
+`config.checkpointer.last_save_model_only = False`. `preserve_dtype_params`
+keeps its usual promotion semantics. Async saves, HF checkpoint paths and
+EMA with checkpointing are unsupported. Dtype-changing export support belongs
+to [#6012](https://github.com/pytorch/torchtitan/pull/6012).
+
+For an MXFP8 recipe, configure block storage before returning the config:
+
+```python
+from torchtitan.experiments.graph_trainer.flex_shard_mxfp8 import configure_flex_shard_mxfp8_blocks
+from torchtitan.quantization.mxfp8 import MXFP8Linear
+
+for _, linear, _, _ in config.model.traverse(MXFP8Linear.Config):
+    linear.input_activation_format_for_backward = "bf16"
+config = configure_flex_shard_mxfp8_blocks(config)
+```
+
+The helper selects FlexShard block placements and replaces MXFP8 linear configs.
+MXFP8 kernels require Blackwell hardware; BF16 is the H100 testing path.
+
 ### GraphPP Pipeline Parallelism
 
 GraphPP is the pipeline-parallel path for GraphTrainer models.

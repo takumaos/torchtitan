@@ -60,6 +60,9 @@ jobs:
           uv pip install \
             "git+https://github.com/meta-pytorch/dist_moe.git@main"
 
+          # Keep the Triton version supplied by PyTorch nightly.
+          uv pip install --no-deps -r torchtitan/experiments/graph_trainer/requirements.txt
+
           mkdir -p "$RUNNER_TEMP/artifacts-to-be-uploaded"
 
           CUDA_HOME=/usr/local/cuda TORCH_SHOW_CPP_STACKTRACES=1 \
