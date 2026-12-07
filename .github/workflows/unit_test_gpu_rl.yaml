@@ -97,25 +97,57 @@ jobs:
 
         export PYTHONPATH="$PWD:${PYTHONPATH:-}"
         MODEL_PATH=$(python -c "from huggingface_hub import snapshot_download; print(snapshot_download('Qwen/Qwen3-0.6B'))")
+        QWEN35_0_8B_PATH=$(python -c "from huggingface_hub import snapshot_download; print(snapshot_download('Qwen/Qwen3.5-0.8B'))")
         sudo mkdir -p "$RUNNER_TEMP/artifacts-to-be-uploaded"
         sudo chown -R $(id -u):$(id -g) "$RUNNER_TEMP/artifacts-to-be-uploaded"
 
-        # Each multi-GPU test runs in its own torchrun launch so it gets a fresh
-        # process group and vLLM engine.
+        # Run disjoint-GPU test launches concurrently on the 8-GPU runner so each
+        # still gets a fresh process group, isolated cache dirs, live prefixed
+        # logs, and its own vLLM engine without leaving 4-6 GPUs idle.
+        source .github/scripts/parallel_gpu_helpers.sh
+
+        # Wave 1 (8 GPUs): four 2-GPU suites in parallel.
         RL_TEST_DUMP_FOLDER="$RUNNER_TEMP/artifacts-to-be-uploaded" \
-          HF_ASSETS_PATH="$MODEL_PATH" torchrun --nproc-per-node=2 -m pytest \
-          tests/rl/unit_tests/gpu/test_bitwise_parity.py::TestBitwiseParityVarlen -v
+          HF_ASSETS_PATH="$MODEL_PATH" \
+          run_gpu_worker varlen "0,1" \
+          torchrun --nproc-per-node=2 --master-port=29510 -m pytest \
+          tests/rl/unit_tests/gpu/test_bitwise_parity.py::TestBitwiseParityVarlen -v &
+        pid_varlen=$!
+
         RL_TEST_DUMP_FOLDER="$RUNNER_TEMP/artifacts-to-be-uploaded" \
-          HF_ASSETS_PATH="$MODEL_PATH" torchrun --nproc-per-node=2 -m pytest \
-          tests/rl/unit_tests/gpu/test_bitwise_parity.py::TestBitwiseParityFlex -v
+          HF_ASSETS_PATH="$MODEL_PATH" \
+          run_gpu_worker flex "2,3" \
+          torchrun --nproc-per-node=2 --master-port=29520 -m pytest \
+          tests/rl/unit_tests/gpu/test_bitwise_parity.py::TestBitwiseParityFlex -v &
+        pid_flex=$!
+
         RL_TEST_DUMP_FOLDER="$RUNNER_TEMP/artifacts-to-be-uploaded" \
-          torchrun --nproc-per-node=2 -m pytest \
-          tests/rl/unit_tests/gpu/test_bitwise_parity.py::TestBitwiseParityQwen35DebugVarlen -v
-        torchrun --nproc-per-node=4 -m pytest \
-          tests/rl/unit_tests/gpu/test_generator_uneven_decode.py -v
+          run_gpu_worker qwen35 "4,5" \
+          torchrun --nproc-per-node=2 --master-port=29530 -m pytest \
+          tests/rl/unit_tests/gpu/test_bitwise_parity.py::TestBitwiseParityQwen35DebugVarlen -v &
+        pid_qwen35=$!
+
         # Launches its own two-GPU torchrun per parallel layout.
-        TORCHTITAN_QWEN3_5_0_8B_HF_PATH=$(python -c "from huggingface_hub import snapshot_download; print(snapshot_download('Qwen/Qwen3.5-0.8B'))") \
-          pytest tests/rl/unit_tests/gpu/test_cp_images.py -v
+        TORCHTITAN_QWEN3_5_0_8B_HF_PATH="$QWEN35_0_8B_PATH" \
+          run_gpu_worker cp_images "6,7" \
+          pytest tests/rl/unit_tests/gpu/test_cp_images.py -v &
+        pid_cp_images=$!
+
+        # Wave 2: once GPUs 0-3 are free, run the 4-GPU decode test alongside cp_images.
+        wait_worker varlen "$pid_varlen"
+        wait_worker flex "$pid_flex"
+
+        run_gpu_worker uneven_decode "0,1,2,3" \
+          torchrun --nproc-per-node=4 --master-port=29540 -m pytest \
+          tests/rl/unit_tests/gpu/test_generator_uneven_decode.py -v &
+        pid_uneven=$!
+
+        wait_worker qwen35 "$pid_qwen35"
+        wait_worker uneven_decode "$pid_uneven"
+        wait_worker cp_images "$pid_cp_images"
+        if [ "$PARALLEL_STATUS" -ne 0 ]; then
+          exit "$PARALLEL_STATUS"
+        fi
 
         # KV offload tests spawn their own generator processes (eight GPUs total).
         python -m pytest -q \

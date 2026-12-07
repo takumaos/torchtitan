@@ -80,16 +80,36 @@ jobs:
         OUTPUT_DIR="$RUNNER_ARTIFACT_DIR/rl"
         mkdir -p "$OUTPUT_DIR"
 
-        RL_TEST_DUMP_FOLDER="$OUTPUT_DIR" torchrun --nproc-per-node=1 -m pytest \
-          tests/rl/unit_tests/gpu/test_bitwise_parity.py::TestBitwiseParityKimiK3DebugVarlen -v
+        # Run the three SM90 unit tests concurrently on disjoint GPUs (1 + 2 + 2 = 5
+        # of 8 H100s) with isolated cache dirs, live prefixed logs, and unique ports.
         # TODO: the test_generator_dp_cudagraph.py tests below are unit tests, not
         # integration tests. They run here because FULL CUDA graphs of the MoE debug
         # models need SM90, and the GPU unit-test job (unit_test_gpu_rl.yaml) runs on
         # A10G. Move them to an SM90 unit-test job.
-        torchrun --nproc-per-node=2 -m pytest \
-          tests/rl/unit_tests/gpu/test_generator_dp_cudagraph.py::test_vllm_dp_decode_graphs_with_prefilling_peer -v
-        torchrun --nproc-per-node=2 -m pytest \
-          tests/rl/unit_tests/gpu/test_generator_dp_cudagraph.py::test_vllm_dp_linear_attention_full_graphs -v
+        source .github/scripts/parallel_gpu_helpers.sh
+
+        RL_TEST_DUMP_FOLDER="$OUTPUT_DIR" \
+          run_gpu_worker kimi_k3 "0" \
+          torchrun --nproc-per-node=1 --master-port=29510 -m pytest \
+          tests/rl/unit_tests/gpu/test_bitwise_parity.py::TestBitwiseParityKimiK3DebugVarlen -v &
+        pid_kimi=$!
+
+        run_gpu_worker dp_decode "1,2" \
+          torchrun --nproc-per-node=2 --master-port=29520 -m pytest \
+          tests/rl/unit_tests/gpu/test_generator_dp_cudagraph.py::test_vllm_dp_decode_graphs_with_prefilling_peer -v &
+        pid_decode=$!
+
+        run_gpu_worker dp_linear_attn "3,4" \
+          torchrun --nproc-per-node=2 --master-port=29530 -m pytest \
+          tests/rl/unit_tests/gpu/test_generator_dp_cudagraph.py::test_vllm_dp_linear_attention_full_graphs -v &
+        pid_linear=$!
+
+        wait_worker kimi_k3 "$pid_kimi"
+        wait_worker dp_decode "$pid_decode"
+        wait_worker dp_linear_attn "$pid_linear"
+        if [ "$PARALLEL_STATUS" -ne 0 ]; then
+          exit "$PARALLEL_STATUS"
+        fi
 
         if [[ "${{ github.event_name }}" == workflow_dispatch || "${{ github.event.schedule }}" == '0 0 * * *' ]]; then
           python -m tests.integration_tests.run_tests "$OUTPUT_DIR/integration" \
